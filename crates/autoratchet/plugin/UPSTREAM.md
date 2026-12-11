@@ -13,5 +13,5 @@
 - `no-unknown-parameters` allows `unknown` on a function passed directly as a promise
   rejection handler (`.catch(fn)`, or the second argument to `.then`), where
   `typescript/use-unknown-in-catch-callback-variable` requires it.
-- `index.js` registers only the rules above. Regenerate everything with
+- `index.js` registers these rules and AutoRatchet's own four. Regenerate it with
   `node scripts/vendor-anti-slop.mjs <anti-slop checkout>`.

@@ -86,20 +86,33 @@ jobs:
           npx autoratchet compare --base "$cases/base" --head "$cases/head"
           test $? -eq 1
 
-  # The action as users run it: it downloads this version's release binary, and Oxlint for the
-  # JavaScript paths. The release PR's version is not published yet, so it skips that one.
+  # The action as users run it: on Linux and macOS it downloads this version's release binary, and
+  # Oxlint for the JavaScript paths. Windows runs it with this branch's build. The release PR's
+  # version is not published yet, so it skips that one.
   action:
     if: github.event_name == 'pull_request' && github.head_ref != 'changeset-release/main'
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 20
+    env:
+      CLI: ${{ matrix.os == 'windows-latest' && 'node bin/autoratchet.js' || '' }}
     steps:
       - uses: actions/checkout@v7
+      - if: env.CLI
+        uses: pnpm/action-setup@v6
+      - if: env.CLI
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+      - if: env.CLI
+        run: pnpm install --frozen-lockfile && pnpm build
       - id: ratchet
         uses: ./
         with:
+          cli: ${{ env.CLI }}
           path: crates bin
           comment: 'false'
           annotations: 'false'
@@ -130,6 +143,7 @@ jobs:
       - id: regression
         uses: ./
         with:
+          cli: ${{ env.CLI }}
           path: ci-regression
           base: HEAD
           comment: 'false'

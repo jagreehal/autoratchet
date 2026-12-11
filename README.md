@@ -48,7 +48,7 @@ counts lint findings ([JavaScript and TypeScript](#lint-rules-javascript-and-typ
 |--------|----------|-------------------:|
 | Cyclomatic complexity ([Oxlint](https://oxc.rs/docs/guide/usage/linter), modified variant) | Decisions in a function: roughly, testing effort | 10 |
 | Cognitive complexity ([SonarSource](https://www.sonarsource.com/docs/CognitiveComplexity.pdf), scored as [Biome](https://biomejs.dev/linter/rules/no-excessive-cognitive-complexity/) does) | How hard the function is to read, weighted by nesting | 15 |
-| Lint findings (anti-slop, plus Oxlint's built-in rules for JavaScript and TypeScript) | Unchecked casts, `unknown` contracts, unparsed `typeof` checks, likely bugs, wasteful array passes | 0 |
+| Lint findings (anti-slop, plus Oxlint's built-in rules for JavaScript and TypeScript) | Unchecked casts, `unknown` contracts, unparsed `typeof` checks, likely bugs, wasteful array passes, stubs, swallowed failures, assertions that always pass | 0 |
 
 ## Use it
 
@@ -123,7 +123,7 @@ Make the job a required status check so a failure blocks merging.
 ### With coding agents
 
 AutoRatchet constrains the output rather than relying on instructions to the author, so it
-treats human- and agent-written code the same. For Claude Code, two hooks run the check while
+treats human- and agent-written code the same. For Claude Code, hooks run the check while
 the agent works and hand any regression straight back to it:
 
 ```bash
@@ -132,11 +132,12 @@ cp node_modules/autoratchet/agent-hooks/claude-code/complexity-check.sh .claude/
 cp node_modules/autoratchet/agent-hooks/claude-code/settings.json .claude/settings.json  # or merge its "hooks" block
 ```
 
-After every edit, the hook checks the file against its last commit. Before the agent finishes,
-it checks every changed file. It blocks on regressions, on files that do not parse, and on any
-new override comment, because an agent may not approve its own exception. The hooks need `git`
-and `jq`. Hooks run on the author's machine, so they are a fast feedback loop; the CI check is
-the enforcement.
+After every edit, the hook checks the file against its last commit. Before the agent finishes, the
+hook checks each file the branch changed, committed or not, against the commit where the branch left
+the default branch, as CI does. It blocks on regressions and on files that do not parse. It also
+blocks on override comments added since your last message: a person approves exceptions, so commit
+yours before you send the next message. The hooks need `git` and `jq`. They run on the author's
+machine as a fast feedback loop, and the CI check is the enforcement.
 
 Set the same limits and paths as CI through the environment, e.g. in the `env` block of
 `.claude/settings.json`:
@@ -275,7 +276,7 @@ CODEOWNERS so workflow and configuration changes need their owners' approval.
 
 AutoRatchet runs two sets of rules:
 
-- 17 anti-slop rules, vendored in `crates/autoratchet/plugin` (MIT).
+- 21 anti-slop rules in `crates/autoratchet/plugin` (see `NOTICE` for licences).
 - 87 of Oxlint's built-in rules: `eqeqeq`, `no-eval`, `no-unreachable`,
   `no-fallthrough`, `no-self-compare`, `no-throw-literal`, the `oxc/*` detectors,
   `typescript/no-explicit-any`, `typescript/no-non-null-assertion`, `import/no-self-import`,
@@ -299,6 +300,13 @@ The anti-slop rules:
 | `no-shape-in-symbol-names` | `shape` in names you own (`UserShape`) |
 | `no-conditional-empty-object-spread` | `...(cond ? { a } : {})` |
 | `no-array-filter-map`, `no-reduce-accumulator-copy`, `oxc/no-accumulating-spread` | an extra array pass, or copying the accumulator in a reducer |
+| `no-placeholder-implementation` | stubs, functions that only throw "not implemented", and comments that stand in for code (`// ... rest of the code`) |
+| `no-silent-fallback` | `catch { return [] }` after an awaited call, with no comment saying why |
+| `no-tautological-assertion` | `expect(true).toBe(true)` and other assertions that always pass |
+| `no-test-env-branch` | a made-up result that production code returns only in tests |
+
+`no-placeholder-implementation`, `no-silent-fallback` and `no-test-env-branch` skip tests, mocks,
+examples and config files.
 
 Each finding counts against the innermost function around it, or the file's `(top level)`. A new
 function must have none, and an existing one may not gain any. Findings already on `main` stay
@@ -328,9 +336,9 @@ stops with exit 4. The rules read syntax, so they run without your project's typ
 ## Lint rules (Rust, Python and Go)
 
 AutoRatchet ports the same ideas to the other languages: typed function boundaries, typed
-dictionaries, a stated invariant for each cast or `unsafe`, and checked assertions. The ports run on
-the syntax tree AutoRatchet already parses, so you install nothing extra. They follow the same
-ratchet as the JavaScript rules.
+dictionaries, a stated invariant for each cast or `unsafe`, checked assertions and finished work.
+The ports run on the syntax tree AutoRatchet already parses, so you install nothing extra. They
+follow the same ratchet as the JavaScript rules.
 
 | Rule | Rejects |
 |------|---------|
@@ -346,6 +354,21 @@ ratchet as the JavaScript rules.
 | `anti-slop-go/no-unsafe-dictionary-type` | `map[K]any` |
 | `anti-slop-go/no-unchecked-type-assertion` | `x.(T)` outside a comma-ok assignment or a type switch |
 | `anti-slop-go/require-safety-comment-for-unsafe` | package `unsafe` without `// SAFETY: <invariant>` above it, under whatever name it is imported (`u.Pointer`, or `Pointer` after `import . "unsafe"`) |
+
+Each language has four rules for finished work under its own prefix:
+
+| Rule | Rust | Python | Go |
+|------|------|--------|----|
+| `no-placeholder-implementation` | `todo!()`; a function that is only `unimplemented!()` | a function that only raises `NotImplementedError`; a method or decorated function only if it says "yet" or "TODO" | a function that only panics with, or returns, a "not implemented" error |
+| `no-silent-fallback` | an empty collection for any error: `Err(_) => vec![]`, `unwrap_or_else(\|_\| vec![])`, `let Ok(x) = … else { return vec![] }`, `if let Ok(x) = … { … } else { vec![] }` | a bare `except` or `except Exception` that only returns an empty collection | `if err != nil { return nil, nil }`, or returning an empty slice or map with no error |
+| `no-tautological-assertion` | `assert!(true)`, `assert_eq!(1, 1)` | `assert True`, `assert (x, "message")`, `self.assertEqual(1, 1)` | testify's `assert.True(t, true)`, `require.Equal(t, 1, 1)`, under any import name |
+| `no-test-env-branch` | a made-up result returned only under `cfg!(test)`, `#[cfg(test)]` or `APP_ENV` = `test` | the same for `"pytest" in sys.modules`, `PYTEST_CURRENT_TEST` or `APP_ENV` = `test` | the same for `testing.Testing()` or `APP_ENV` = `test` |
+
+`no-placeholder-implementation` also reports comments that stand in for code, and an empty function
+or empty return value beside a comment such as `TODO: implement`. It skips tests, mocks and examples,
+as `no-silent-fallback` and `no-test-env-branch` do. `no-test-env-branch` allows a function that picks
+a setting, such as a log level. If an empty value is the right answer to a failure, say why in a
+comment there. The testify checks follow `assert.New(t)`, struct fields and suites.
 
 A `SAFETY:` comment counts on the line itself, directly above it, or above the first line of the
 statement it is in, so a call that wraps over several lines needs one comment at its top.

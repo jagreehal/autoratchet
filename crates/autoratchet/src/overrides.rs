@@ -170,7 +170,7 @@ pub fn is_native(file: &str) -> bool {
 
 /// Names, scores and overrides for a Rust, Python or Go file.
 pub fn analyse_native(file: &str, source: &str) -> crate::lang::NativeAnalysis {
-    if file.ends_with(".py") {
+    let mut analysis = if file.ends_with(".py") {
         crate::python::analyse_python(source)
     } else if file.ends_with(".go") {
         crate::go::analyse_go(source)
@@ -180,7 +180,20 @@ pub fn analyse_native(file: &str, source: &str) -> crate::lang::NativeAnalysis {
             analysis.findings.retain(|f| f.rule != "anti-slop-rust(no-unwrap)");
         }
         analysis
+    };
+    // Tests, mocks and examples may stub things: these three rules are for code that ships.
+    if crate::unfinished::is_support_file(file) {
+        analysis.findings.retain(|f| {
+            ![
+                "(no-placeholder-implementation)",
+                "(no-silent-fallback)",
+                "(no-test-env-branch)",
+            ]
+            .iter()
+            .any(|r| f.rule.ends_with(r))
+        });
     }
+    analysis
 }
 
 pub fn is_source_file(file: &str) -> bool {

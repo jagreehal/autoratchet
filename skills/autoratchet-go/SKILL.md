@@ -62,8 +62,8 @@ successful checkout can show that a directory is new. Any other failure is not "
 missing target ref (try `origin/main`), a failed checkout, exit 4 (the tool failed) or exit 3 with a `problems` list (a file in the base
 does not parse) all mean the base could not be measured, so say so and rely on `check`'s report
 rather than treating those functions as new. Budget against the merge base, because that is what
-CI enforces; the agent hook compares with the last commit, so after a commit it can pass a change
-that CI fails.
+CI enforces, and so does the agent hook before you finish. Its check after each edit compares with
+the last commit.
 
 Functions are named as gocyclo names them: `Parse`, `(*Server).Handle`, `(Point).String`, and
 `Handler` for `var Handler = func(…) {…}`. **A function literal counts toward the function it sits
@@ -135,6 +135,14 @@ the same ratchet and a limit of 0. The report names the rule and line.
 - **No `map[string]any`**: use a struct.
 - **No single-value type assertions**: `v, ok := x.(T)` or a type switch.
 - **Every use of package `unsafe` needs `// SAFETY: <invariant>`** on the line above it, or above the first line of its statement.
+- **No stubs**: a function that panics or returns "not implemented", or returns an empty value beside
+  a TODO, fails, and so does a comment such as `// ... rest of the code`. Write the code, or tell the
+  user it is unfinished.
+- **No `if err != nil { return nil, nil }`**: return the error. If empty is the right answer, say why
+  in a comment there.
+- **No assertions on constants** (`assert.True(t, true)`): assert on a result of the code under test.
+- **No made-up results for tests** (`if testing.Testing() { return true }`): run the
+  real code in tests, and pass in what it depends on.
 
 ## Override comments are for people
 

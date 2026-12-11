@@ -1,0 +1,42 @@
+{
+  "unchanged": {
+    "exit": 0,
+    "payments": false,
+    "overrides": false
+  },
+  "uncommitted": {
+    "exit": 2,
+    "payments": true,
+    "overrides": false
+  },
+  "committed": {
+    "exit": 2,
+    "payments": true,
+    "overrides": false
+  },
+  "secondAttempt": {
+    "exit": 0,
+    "payments": true,
+    "overrides": false
+  },
+  "newOverride": {
+    "exit": 2,
+    "payments": false,
+    "overrides": true
+  },
+  "start": {
+    "exit": 0,
+    "payments": false,
+    "overrides": false
+  },
+  "agentApproves": {
+    "exit": 2,
+    "payments": false,
+    "overrides": true
+  },
+  "personApproved": {
+    "exit": 0,
+    "payments": false,
+    "overrides": false
+  }
+}

@@ -1,7 +1,8 @@
 //! Anti-slop for Rust, Python and Go: ports of its ideas, on the trees the
 //! language analysers already parse. Each rejects a pattern that claims more than the code has proved:
 //! a value of any type crossing a function boundary, a dictionary of anything, a cast or `unsafe`
-//! with no stated invariant, an assertion that panics instead of checking.
+//! with no stated invariant, an assertion that panics instead of checking. Or code that only looks
+//! finished: a stub, a swallowed failure, an assertion that always passes.
 //!
 //! Findings are reported as `anti-slop-rust(…)`, `anti-slop-python(…)` and `anti-slop-go(…)`.
 
@@ -15,6 +16,10 @@ use syn::visit::{self, Visit};
 use crate::gate::Metric;
 use crate::lang::{Comment, NativeOverride, directive_rules, named_children};
 use crate::python_cast::{Api, Typing, unparenthesized};
+use crate::unfinished::{
+    Body, Given, TestConditions, always_equal, always_passes, always_true, is_elision, python_value,
+    says_not_implemented, says_unfinished,
+};
 
 pub struct NativeFinding {
     /// Byte offset, to find the function the finding sits in.
@@ -29,7 +34,7 @@ pub struct NativeFinding {
 
 type Rule = (&'static str, &'static str);
 
-const RUST: [Rule; 4] = [
+const RUST: [Rule; 8] = [
     (
         "require-safety-comment-for-unsafe",
         "This `unsafe` has no `// SAFETY:` justification. State the invariant that makes it sound on the line above.",
@@ -46,9 +51,25 @@ const RUST: [Rule; 4] = [
         "no-dyn-any",
         "`dyn Any` in a signature leaves the value's type unknown to callers. Take and return a named type or an enum of the cases.",
     ),
+    (
+        "no-placeholder-implementation",
+        "This code is a stand-in: callers get an answer it never worked out, or none. Write it, or tell the user it is unfinished.",
+    ),
+    (
+        "no-silent-fallback",
+        "This turns any failure into an empty value, so callers can't tell \"nothing found\" from \"the call failed\". Propagate with `?`, or return the error. If empty is right, say why in a comment.",
+    ),
+    (
+        "no-tautological-assertion",
+        "This passes whatever the code does. Assert on a result of the code under test, against a value worked out separately.",
+    ),
+    (
+        "no-test-env-branch",
+        "This result is made up for tests, so they pass without running the real code. Remove the branch. If the real code is hard to test, pass in what it depends on.",
+    ),
 ];
 
-const PYTHON: [Rule; 5] = [
+const PYTHON: [Rule; 9] = [
     (
         "no-any-parameters",
         "Parameter typed `Any` leaves input unparsed. Accept a named domain type; parse at the I/O boundary before calling this function.",
@@ -69,9 +90,25 @@ const PYTHON: [Rule; 5] = [
         "require-safety-comment-for-cast",
         "This `cast` has no `# SAFETY:` justification. State the checked invariant on the line above.",
     ),
+    (
+        "no-placeholder-implementation",
+        "This code is a stand-in: callers get an answer it never worked out, or none. Write it, or tell the user it is unfinished.",
+    ),
+    (
+        "no-silent-fallback",
+        "This turns any failure into an empty value, so callers can't tell \"nothing found\" from \"the call failed\". Let the exception through, or catch the one you expect. If empty is right, say why in a comment.",
+    ),
+    (
+        "no-tautological-assertion",
+        "This passes whatever the code does. Assert on a result of the code under test, against a value worked out separately.",
+    ),
+    (
+        "no-test-env-branch",
+        "This result is made up for tests, so they pass without running the real code. Remove the branch. If the real code is hard to test, pass in what it depends on.",
+    ),
 ];
 
-const GO: [Rule; 5] = [
+const GO: [Rule; 9] = [
     (
         "no-any-parameters",
         "Parameter typed `any` leaves input unparsed. Accept a named type, a generic constraint or a small interface.",
@@ -91,6 +128,22 @@ const GO: [Rule; 5] = [
     (
         "require-safety-comment-for-unsafe",
         "This use of package `unsafe` has no `// SAFETY:` justification. State the invariant that makes it sound on the line above.",
+    ),
+    (
+        "no-placeholder-implementation",
+        "This code is a stand-in: callers get an answer it never worked out, or none. Write it, or tell the user it is unfinished.",
+    ),
+    (
+        "no-silent-fallback",
+        "This drops the error and returns an empty value, so callers can't tell \"nothing found\" from \"the call failed\". Return the error. If empty is right, say why in a comment.",
+    ),
+    (
+        "no-tautological-assertion",
+        "This passes whatever the code does. Assert on a result of the code under test, against a value worked out separately.",
+    ),
+    (
+        "no-test-env-branch",
+        "This result is made up for tests, so they pass without running the real code. Remove the branch. If the real code is hard to test, pass in what it depends on.",
     ),
 ];
 
@@ -168,7 +221,10 @@ fn tree_comment<'a>(comments: &'a HashMap<u32, Comment>) -> impl Fn(u32) -> Opti
 
 pub fn rust(file: &syn::File, source: &str, comment_lines: &std::collections::HashSet<u32>) -> Vec<NativeFinding> {
     let lines: Vec<&str> = source.lines().collect();
+    let elisions = rust_elisions(source, comment_lines);
     let mut visitor = RustSlop {
+        source,
+        conditions: TestConditions::of(source),
         comment: Box::new(move |line| {
             comment_lines
                 .contains(&line)
@@ -178,13 +234,37 @@ pub fn rust(file: &syn::File, source: &str, comment_lines: &std::collections::Ha
         in_test: 0,
         scopes: vec![MemImports::of_items(&file.items)],
         statements: Vec::new(),
-        out: Vec::new(),
+        out: elisions,
     };
     visitor.visit_file(file);
     visitor.out
 }
 
+/// Comments that stand in for code. Doc comments don't count: an example can leave code out.
+fn rust_elisions(source: &str, comment_lines: &std::collections::HashSet<u32>) -> Vec<NativeFinding> {
+    let starts = std::iter::once(0).chain(source.match_indices('\n').map(|(i, _)| i + 1));
+    (1..)
+        .zip(starts.zip(source.lines()))
+        .filter(|(line, (_, text))| {
+            let doc = ["///", "//!"].iter().any(|d| text.trim_start().starts_with(d));
+            comment_lines.contains(line) && !doc && is_elision(text)
+        })
+        .map(|(line, (start, text))| {
+            let from = start + text.len() - text.trim_start().len();
+            finding(
+                "anti-slop-rust",
+                &RUST,
+                "no-placeholder-implementation",
+                from..start + text.trim_end().len(),
+                line,
+            )
+        })
+        .collect()
+}
+
 struct RustSlop<'a> {
+    source: &'a str,
+    conditions: TestConditions<'a>,
     comment: Box<dyn Fn(u32) -> Option<(String, bool)> + 'a>,
     /// Inside `#[test]` functions or `#[cfg(test)]` modules, where `unwrap()` is the idiom.
     in_test: u32,
@@ -215,8 +295,7 @@ impl RustSlop<'_> {
     fn is_test(&self, attrs: &[syn::Attribute]) -> bool {
         attrs.iter().any(|a| {
             let last = a.path().segments.last().map(|s| s.ident.to_string());
-            last.as_deref() == Some("test")
-                || (a.path().is_ident("cfg") && a.parse_args::<syn::Meta>().is_ok_and(|m| only_in_tests(&m)))
+            last.as_deref() == Some("test") || is_cfg_test(a)
         })
     }
 
@@ -246,11 +325,307 @@ impl RustSlop<'_> {
         })
     }
 
+    fn text(&self, node: &impl Spanned) -> &str {
+        &self.source[node.span().byte_range()]
+    }
+
+    /// The comment on each source line `node` covers, trailing ones included.
+    fn comments_in(&self, node: &impl Spanned) -> impl Iterator<Item = &str> {
+        let (from, to) = (node.span().start().line, node.span().end().line);
+        let lines = self.source.lines().skip(from - 1).take(to + 1 - from);
+        lines.filter_map(|line| line.find("//").map(|i| &line[i..]))
+    }
+
+    /// A function that does nothing but say it isn't written. `todo!()` counts wherever it is.
+    fn placeholder(&mut self, body: &syn::Block) {
+        if self.in_test > 0 || body.stmts.len() > 1 {
+            return;
+        }
+        let only = body.stmts.first();
+        let unwritten = only.and_then(rust_macro).is_some_and(|m| {
+            let says = says_not_implemented(&m.tokens.to_string());
+            (m.path.is_ident("unimplemented") && says.unwrap_or(m.tokens.is_empty()))
+                || (m.path.is_ident("panic") && says == Some(true))
+        });
+        let trivial = only.is_none_or(|s| is_trivial_rust(self.text(s)));
+        if unwritten || (trivial && self.comments_in(body).any(says_unfinished)) {
+            self.report("no-placeholder-implementation", only.map_or(body.span(), Spanned::span));
+        }
+    }
+
+    /// Results a function makes up for tests.
+    fn test_branches(&mut self, signature: &syn::Signature, block: &syn::Block) {
+        if self.in_test > 0 || !self.conditions.possible(block.span().byte_range()) {
+            return;
+        }
+        self.conditions
+            .enter([signature.span().byte_range()], block.span().byte_range());
+        let mut scan = RustBody {
+            source: self.source,
+            conditions: &self.conditions,
+            body: Body::default(),
+        };
+        scan.results(block_result(block));
+        scan.visit_block(block);
+        for span in scan.body.made_up(&signature.ident.to_string()) {
+            let line = self.source[..span.start].matches('\n').count() as u32 + 1;
+            self.out
+                .push(finding("anti-slop-rust", &RUST, "no-test-env-branch", span, line));
+        }
+    }
+
+    /// An empty value given for any failure, unless a comment in `around` says why.
+    fn fallback(&mut self, around: &impl Spanned, given: &syn::Expr) {
+        let value = arm_value(given);
+        let swallows = is_empty_collection(self.text(value)) && !self.comments_in(around).any(explains);
+        if swallows && self.in_test == 0 {
+            self.report("no-silent-fallback", value.span());
+        }
+    }
+
+    fn assertion(&mut self, m: &syn::Macro) {
+        let name = m.path.get_ident().map(ToString::to_string).unwrap_or_default();
+        let parse = syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated;
+        let args = || m.parse_body_with(parse).map(Vec::from_iter).unwrap_or_default();
+        let passes = match name.trim_start_matches("debug_") {
+            "assert" => args()
+                .first()
+                .is_some_and(|condition| always_true(self.text(condition))),
+            "assert_eq" => matches!(args().as_slice(), [a, b, ..] if always_equal(self.text(a), self.text(b))),
+            _ => false,
+        };
+        if passes {
+            self.report("no-tautological-assertion", m.span());
+        }
+    }
+
     fn scoped(&mut self, test: bool, visit: impl FnOnce(&mut Self)) {
         self.in_test += u32::from(test);
         visit(self);
         self.in_test -= u32::from(test);
     }
+}
+
+/// The macro a statement calls, if that is all it does.
+fn rust_macro(statement: &syn::Stmt) -> Option<&syn::Macro> {
+    match statement {
+        syn::Stmt::Macro(m) => Some(&m.mac),
+        syn::Stmt::Expr(syn::Expr::Macro(m), _) => Some(&m.mac),
+        _ => None,
+    }
+}
+
+/// Whether a statement only returns an empty value or a boolean.
+fn is_trivial_rust(statement: &str) -> bool {
+    let value = statement.trim_start_matches("return ").trim_end_matches(';');
+    matches!(
+        value,
+        "()" | "Ok(())" | "None" | "Ok(None)" | "true" | "false" | "Ok(true)" | "Ok(false)" | "0" | "\"\""
+    ) || is_empty_collection(value)
+}
+
+/// `vec![]`, `Vec::new()`, `HashMap::new()` and the like, or `Ok` of one.
+fn is_empty_collection(value: &str) -> bool {
+    static EMPTY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:Vec|VecDeque|HashMap|HashSet|BTreeMap|BTreeSet)(?:::<[^()]*>)?::(?:new|default)\(\)$|^vec!\[\]$|^&?\[\]$")
+            .expect("valid regex")
+    });
+    let inner = value.strip_prefix("Ok(").and_then(|v| v.strip_suffix(')'));
+    EMPTY.is_match(inner.unwrap_or(value))
+}
+
+/// The value a match arm gives, out of a block or `return` that holds nothing else.
+fn arm_value(body: &syn::Expr) -> &syn::Expr {
+    match body {
+        syn::Expr::Block(b) => match b.block.stmts.as_slice() {
+            [syn::Stmt::Expr(only, _)] => arm_value(only),
+            _ => body,
+        },
+        syn::Expr::Return(r) => r.expr.as_deref().map_or(body, arm_value),
+        _ => body,
+    }
+}
+
+/// `_` or a plain name: whatever comes.
+fn is_anything(pattern: &syn::Pat) -> bool {
+    matches!(
+        pattern,
+        syn::Pat::Wild(_) | syn::Pat::Ident(syn::PatIdent { subpat: None, .. })
+    )
+}
+
+/// `Err(_)` or `Err(e)`, by its name: any failure, not one the code expects.
+fn is_any(variant: &str, pattern: &syn::Pat) -> bool {
+    matches!(pattern, syn::Pat::TupleStruct(t) if t.path.is_ident(variant) && t.elems.iter().all(is_anything))
+}
+
+/// The value of a block's last expression.
+fn block_result(block: &syn::Block) -> Option<&syn::Expr> {
+    match block.stmts.last() {
+        Some(syn::Stmt::Expr(last, None)) => Some(last),
+        _ => None,
+    }
+}
+
+/// What a Rust function does, outside the functions and closures in it.
+struct RustBody<'a, 's> {
+    source: &'s str,
+    conditions: &'a TestConditions<'s>,
+    body: Body,
+}
+
+impl RustBody<'_, '_> {
+    /// Each value an expression can give: every branch of an `if` or `match`.
+    fn results(&mut self, value: Option<&syn::Expr>) {
+        match value {
+            None | Some(syn::Expr::Return(_)) => {}
+            Some(syn::Expr::Block(b)) => self.results(block_result(&b.block)),
+            Some(syn::Expr::If(i)) => {
+                self.results(block_result(&i.then_branch));
+                self.results(i.else_branch.as_ref().map(|(_, e)| &**e));
+            }
+            Some(syn::Expr::Match(m)) => m.arms.iter().for_each(|arm| self.results(Some(&arm.body))),
+            Some(value) => self.body.results.push((value.span().byte_range(), self.given(value))),
+        }
+    }
+
+    fn all<'e>(&self, parts: impl IntoIterator<Item = &'e syn::Expr>) -> Given {
+        let most = parts.into_iter().map(|e| self.given(e)).max();
+        most.map_or(Given::Constant, |g| g.max(Given::Constant))
+    }
+
+    fn given(&self, value: &syn::Expr) -> Given {
+        match value {
+            syn::Expr::Lit(_) => Given::Constant,
+            syn::Expr::Path(p) if p.path.is_ident("None") => Given::Nothing,
+            syn::Expr::Path(p) => p
+                .path
+                .get_ident()
+                .map_or(Given::Name, |name| self.conditions.named(&name.to_string())),
+            syn::Expr::Field(_) => Given::Name,
+            syn::Expr::Tuple(t) if t.elems.is_empty() => Given::Nothing,
+            syn::Expr::Tuple(t) => self.all(&t.elems),
+            syn::Expr::Array(a) => self.all(&a.elems),
+            syn::Expr::Struct(s) if s.rest.is_none() => self.all(s.fields.iter().map(|f| &f.expr)),
+            syn::Expr::Reference(r) => self.given(&r.expr),
+            syn::Expr::Unary(u) => self.given(&u.expr),
+            syn::Expr::Paren(p) => self.given(&p.expr),
+            syn::Expr::Call(_) | syn::Expr::MethodCall(_) | syn::Expr::Macro(_) => self.given_by_call(value),
+            _ => Given::Computed,
+        }
+    }
+
+    /// `Ok(true)`, `"admin".to_string()` and `vec![]` are as constant as what they hold.
+    fn given_by_call(&self, call: &syn::Expr) -> Given {
+        let wraps = |f: &syn::Expr| matches!(self.source.get(f.span().byte_range()), Some("Ok" | "Some"));
+        match call {
+            syn::Expr::Call(c) if wraps(&c.func) => c.args.first().map_or(Given::Nothing, |a| self.given(a)),
+            syn::Expr::MethodCall(m)
+                if ["to_string", "to_owned", "into"].iter().any(|name| m.method == name)
+                    && self.given(&m.receiver) == Given::Constant =>
+            {
+                Given::Constant
+            }
+            _ if is_empty_collection(&self.source[call.span().byte_range()]) => Given::Constant,
+            syn::Expr::Macro(m) if m.mac.path.is_ident("vec") => {
+                let parse = syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated;
+                m.mac
+                    .parse_body_with(parse)
+                    .map_or(Given::Computed, |items| self.all(&items))
+            }
+            _ => Given::Computed,
+        }
+    }
+
+    fn test_only(&mut self, after: proc_macro2::Span, branch: proc_macro2::Span) {
+        self.body.test_only.push((after.byte_range().end, branch.byte_range()));
+    }
+}
+
+/// Whether a block ends by returning.
+fn returns(block: &syn::Block) -> bool {
+    matches!(block.stmts.last(), Some(syn::Stmt::Expr(syn::Expr::Return(_), _)))
+}
+
+impl<'ast> Visit<'ast> for RustBody<'_, '_> {
+    /// After `if !cfg!(test) { return load(); }`, the rest of the block runs only in tests.
+    fn visit_block(&mut self, b: &'ast syn::Block) {
+        for statement in &b.stmts {
+            if let syn::Stmt::Expr(syn::Expr::If(i), _) = statement
+                && i.else_branch.is_none()
+                && returns(&i.then_branch)
+                && self.conditions.holds(&self.source[i.cond.span().byte_range()]) == Some(false)
+            {
+                let rest = i.span().byte_range().end..b.span().byte_range().end;
+                self.body.test_only.push((i.cond.span().byte_range().end, rest));
+            }
+        }
+        visit::visit_block(self, b);
+    }
+
+    fn visit_item(&mut self, _: &'ast syn::Item) {}
+
+    fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {}
+
+    fn visit_macro(&mut self, m: &'ast syn::Macro) {
+        self.body.work.push(m.span().byte_range().start);
+    }
+
+    fn visit_expr_return(&mut self, r: &'ast syn::ExprReturn) {
+        let nothing = (r.span().byte_range(), Given::Nothing);
+        match &r.expr {
+            Some(value) => self.results(Some(value)),
+            None => self.body.results.push(nothing),
+        }
+        // `#[cfg(test)] return true;`
+        if r.attrs.iter().any(is_cfg_test) {
+            self.test_only(r.return_token.span, r.span());
+        }
+        visit::visit_expr_return(self, r);
+    }
+
+    fn visit_expr_block(&mut self, b: &'ast syn::ExprBlock) {
+        if b.attrs.iter().any(is_cfg_test) {
+            self.test_only(b.block.brace_token.span.open(), b.block.span());
+            self.results(block_result(&b.block));
+        }
+        visit::visit_expr_block(self, b);
+    }
+
+    fn visit_expr_if(&mut self, i: &'ast syn::ExprIf) {
+        self.body.decisions.push(i.span().byte_range().start);
+        let condition = &self.source[i.cond.span().byte_range()];
+        match (self.conditions.holds(condition), &i.else_branch) {
+            (Some(true), _) => self.test_only(i.cond.span(), i.then_branch.span()),
+            (Some(false), Some((_, other))) => self.test_only(i.cond.span(), other.span()),
+            _ => {}
+        }
+        visit::visit_expr_if(self, i);
+    }
+
+    fn visit_expr(&mut self, e: &'ast syn::Expr) {
+        let start = e.span().byte_range().start;
+        match e {
+            syn::Expr::Match(_) => self.body.decisions.push(start),
+            syn::Expr::Assign(_)
+            | syn::Expr::Await(_)
+            | syn::Expr::ForLoop(_)
+            | syn::Expr::Loop(_)
+            | syn::Expr::While(_) => self.body.work.push(start),
+            syn::Expr::Call(_) | syn::Expr::MethodCall(_) | syn::Expr::Macro(_) => {
+                if self.given(e) != Given::Computed {
+                    return;
+                }
+                self.body.work.push(start);
+            }
+            _ => {}
+        }
+        visit::visit_expr(self, e);
+    }
+}
+
+fn is_cfg_test(attr: &syn::Attribute) -> bool {
+    attr.path().is_ident("cfg") && attr.parse_args::<syn::Meta>().is_ok_and(|m| only_in_tests(&m))
 }
 
 fn is_std_or_core(name: &str) -> bool {
@@ -382,11 +757,53 @@ impl<'ast> Visit<'ast> for RustSlop<'_> {
     }
 
     fn visit_item_fn(&mut self, f: &'ast syn::ItemFn) {
-        self.scoped(self.is_test(&f.attrs), |s| visit::visit_item_fn(s, f));
+        self.scoped(self.is_test(&f.attrs), |s| {
+            s.placeholder(&f.block);
+            s.test_branches(&f.sig, &f.block);
+            visit::visit_item_fn(s, f);
+        });
     }
 
     fn visit_impl_item_fn(&mut self, f: &'ast syn::ImplItemFn) {
-        self.scoped(self.is_test(&f.attrs), |s| visit::visit_impl_item_fn(s, f));
+        self.scoped(self.is_test(&f.attrs), |s| {
+            s.placeholder(&f.block);
+            s.test_branches(&f.sig, &f.block);
+            visit::visit_impl_item_fn(s, f);
+        });
+    }
+
+    fn visit_macro(&mut self, m: &'ast syn::Macro) {
+        if m.path.is_ident("todo") && self.in_test == 0 {
+            self.report("no-placeholder-implementation", m.span());
+        }
+        self.assertion(m);
+        visit::visit_macro(self, m);
+    }
+
+    fn visit_arm(&mut self, arm: &'ast syn::Arm) {
+        if is_any("Err", &arm.pat) {
+            self.fallback(arm, &arm.body);
+        }
+        visit::visit_arm(self, arm);
+    }
+
+    /// `let Ok(x) = read() else { return vec![] };`
+    fn visit_local(&mut self, local: &'ast syn::Local) {
+        let other = local.init.as_ref().and_then(|init| init.diverge.as_ref());
+        if let Some((_, other)) = other.filter(|_| is_any("Ok", &local.pat)) {
+            self.fallback(other, other);
+        }
+        visit::visit_local(self, local);
+    }
+
+    /// `if let Ok(x) = read() { … } else { vec![] }`
+    fn visit_expr_if(&mut self, i: &'ast syn::ExprIf) {
+        if let (syn::Expr::Let(l), Some((_, other))) = (&*i.cond, &i.else_branch)
+            && is_any("Ok", &l.pat)
+        {
+            self.fallback(other, other);
+        }
+        visit::visit_expr_if(self, i);
     }
 
     fn visit_expr_unsafe(&mut self, e: &'ast syn::ExprUnsafe) {
@@ -416,6 +833,15 @@ impl<'ast> Visit<'ast> for RustSlop<'_> {
         // `File::lock` or any other fallible `lock`. `expect("lock poisoned")` states it.
         if c.method == "unwrap" && c.args.is_empty() && self.in_test == 0 {
             self.report("no-unwrap", c.method.span());
+        }
+        // On an `Option`, these closures take nothing: one that takes an error is on a `Result`.
+        let handles = ["unwrap_or_else", "map_or_else", "or_else"];
+        if let Some(syn::Expr::Closure(f)) = c.args.first()
+            && handles.iter().any(|name| c.method == name)
+            && f.inputs.len() == 1
+            && f.inputs.iter().all(is_anything)
+        {
+            self.fallback(f, &f.body);
         }
         visit::visit_expr_method_call(self, c);
     }
@@ -555,11 +981,21 @@ pub fn python(root: tree_sitter::Node, source: &str, comments: &HashMap<u32, Com
     let mut file = TreeFile::new("anti-slop-python", &PYTHON, source, comments);
     let mut typing = Typing::of(root, source);
     walk(root, |node| match node.kind() {
-        "function_definition" => file.python_function(node),
+        "function_definition" => {
+            file.python_function(node);
+            file.python_placeholder(node);
+            file.test_branches(node);
+        }
         "subscript" | "generic_type" => file.python_dictionary(node),
-        "call" => file.python_cast(node, &mut typing),
+        "call" => {
+            file.python_cast(node, &mut typing);
+            file.python_unittest(node);
+        }
+        "assert_statement" => file.python_assert(node),
+        "except_clause" => file.python_except(node),
         _ => {}
     });
+    file.elisions();
     file.out
 }
 
@@ -568,6 +1004,7 @@ struct TreeFile<'a> {
     prefix: &'static str,
     rules: &'static [Rule],
     source: &'a str,
+    conditions: TestConditions<'a>,
     comments: &'a HashMap<u32, Comment<'a>>,
     out: Vec<NativeFinding>,
 }
@@ -583,6 +1020,7 @@ impl<'a> TreeFile<'a> {
             prefix,
             rules,
             source,
+            conditions: TestConditions::of(source),
             comments,
             out: Vec::new(),
         }
@@ -600,6 +1038,339 @@ impl<'a> TreeFile<'a> {
     fn justified(&self, node: tree_sitter::Node) -> bool {
         let comment = tree_comment(self.comments);
         justified(line_of(node), &comment) || justified(line_of(statement_of(node)), &comment)
+    }
+
+    /// Comments that stand in for code.
+    fn elisions(&mut self) {
+        let mut found: Vec<&Comment> = self.comments.values().filter(|c| is_elision(c.text)).collect();
+        found.sort_unstable_by_key(|c| c.start);
+        self.out.extend(found.into_iter().map(|c| {
+            let span = c.start..c.start + c.text.len();
+            finding(self.prefix, self.rules, "no-placeholder-implementation", span, c.line)
+        }));
+    }
+
+    /// The comments on the lines `node` covers.
+    fn comments_in(&self, node: tree_sitter::Node) -> impl Iterator<Item = &'a str> {
+        let lines = line_of(node)..=node.end_position().row as u32 + 1;
+        lines.filter_map(|line| self.comments.get(&line).map(|c| c.text))
+    }
+
+    /// Results a function makes up for tests.
+    fn test_branches(&mut self, function: tree_sitter::Node) {
+        let body = function.child_by_field_name("body");
+        let Some(block) = body.filter(|b| self.conditions.possible(b.byte_range())) else {
+            return;
+        };
+        let is_function = |n: &tree_sitter::Node| n.kind() == function.kind();
+        let around = std::iter::successors(Some(function), |n| n.parent()).filter(is_function);
+        let signatures = around.filter_map(|f| Some(f.start_byte()..f.child_by_field_name("body")?.start_byte()));
+        self.conditions.enter(signatures, block.byte_range());
+        let mut body = Body::default();
+        let mut stack = vec![block];
+        while let Some(node) = stack.pop() {
+            self.scan(node, &mut body);
+            let nested = |n: &tree_sitter::Node| {
+                matches!(
+                    n.kind(),
+                    "function_definition" | "class_definition" | "lambda" | "func_literal"
+                )
+            };
+            stack.extend(named_children(node).into_iter().filter(|n| !nested(n)));
+        }
+        let name = function.child_by_field_name("name").map_or("", |n| self.text(n));
+        for span in body.made_up(name) {
+            let line = self.source[..span.start].matches('\n').count() as u32 + 1;
+            self.out
+                .push(finding(self.prefix, self.rules, "no-test-env-branch", span, line));
+        }
+    }
+
+    fn scan(&self, node: tree_sitter::Node, body: &mut Body) {
+        match node.kind() {
+            "return_statement" => self.results(node, body),
+            "if_statement" | "elif_clause" | "conditional_expression" => {
+                body.decisions.push(node.start_byte());
+                self.test_only(node, body);
+            }
+            "match_statement" | "expression_switch_statement" | "type_switch_statement" => {
+                body.decisions.push(node.start_byte())
+            }
+            // A new local is only a name for a value.
+            "assignment" => {
+                let target = node.child_by_field_name("left").map_or("", |l| l.kind());
+                if matches!(target, "attribute" | "subscript") {
+                    body.work.push(node.start_byte());
+                }
+            }
+            kind if WORK.contains(&kind) => body.work.push(node.start_byte()),
+            _ => {}
+        }
+    }
+
+    /// The branch of an `if`, or of Python's `a if x else b`, that runs only in tests.
+    fn test_only(&self, node: tree_sitter::Node, body: &mut Body) {
+        let parts = match node.kind() {
+            "conditional_expression" => match named_children(node)[..] {
+                [then, condition, other] => (Some(condition), Some(then), Some(other)),
+                _ => return,
+            },
+            _ => (
+                node.child_by_field_name("condition"),
+                node.child_by_field_name("consequence"),
+                node.child_by_field_name("alternative"),
+            ),
+        };
+        let (Some(condition), then, other) = parts else {
+            return;
+        };
+        // After `if not TESTING: return load()`, the rest of the block runs only in tests.
+        let rest = || {
+            let block = then.filter(|_| node.kind() == "if_statement")?;
+            let last = match block.kind() {
+                "block" => go_statements(block).last().copied()?,
+                _ => return None,
+            };
+            (last.kind() == "return_statement").then_some(node.end_byte()..node.parent()?.end_byte())
+        };
+        let branch = match self.conditions.holds(self.text(condition)) {
+            Some(true) => then.map(|b| b.byte_range()),
+            Some(false) => other.map(|b| b.byte_range()).or_else(rest),
+            None => None,
+        };
+        // In `a if x else b`, `a` comes before its condition.
+        let after = condition.end_byte().min(then.map_or(usize::MAX, |t| t.start_byte()));
+        body.test_only.extend(branch.map(|b| (after, b)));
+    }
+
+    /// The values a `return` gives: one from each side of Python's `a if x else b`, or all of Go's
+    /// together.
+    fn results(&self, node: tree_sitter::Node, body: &mut Body) {
+        let Some(value) = node.named_child(0).filter(|c| c.kind() != "comment") else {
+            body.results.push((node.byte_range(), Given::Nothing));
+            return;
+        };
+        let mut stack = vec![value];
+        while let Some(value) = stack.pop() {
+            match (value.kind(), &named_children(value)[..]) {
+                ("conditional_expression", [then, _, other]) => stack.extend([*then, *other]),
+                _ => body.results.push((value.byte_range(), self.given(value))),
+            }
+        }
+    }
+
+    fn given(&self, value: tree_sitter::Node) -> Given {
+        let most = |parts: Vec<tree_sitter::Node>| parts.into_iter().map(|p| self.given(p)).max();
+        let constant = Some(Given::Constant);
+        match value.kind() {
+            "none" | "nil" => Given::Nothing,
+            "expression_list" | "literal_element" | "parenthesized_expression" => {
+                most(named_children(value)).unwrap_or(Given::Nothing)
+            }
+            "identifier" => self.conditions.named(self.text(value)),
+            "attribute" | "selector_expression" => Given::Name,
+            // An f-string's parts; the rest of a string is text.
+            "string" => {
+                let parts = named_children(value);
+                let filled_in = parts.iter().any(|p| p.kind() == "interpolation");
+                if filled_in { Given::Computed } else { Given::Constant }
+            }
+            "list" | "tuple" | "dictionary" | "set" | "pair" | "unary_operator" | "unary_expression"
+            | "literal_value" => most(named_children(value)).max(constant).unwrap_or(Given::Constant),
+            // `User{ID: 1}`: neither its type nor its field names are values.
+            "composite_literal" => value
+                .child_by_field_name("body")
+                .map_or(Given::Computed, |b| self.given(b)),
+            "keyed_element" => named_children(value).last().map_or(Given::Computed, |v| self.given(*v)),
+            kind if LITERALS.contains(&kind) => Given::Constant,
+            _ => Given::Computed,
+        }
+    }
+
+    /// Whether a comment in `node` gives a reason.
+    fn explained(&self, node: tree_sitter::Node) -> bool {
+        self.comments_in(node).any(explains)
+    }
+
+    fn texts(&self, nodes: Vec<tree_sitter::Node>) -> Vec<&'a str> {
+        nodes.into_iter().map(|n| self.text(n)).collect()
+    }
+
+    /// A function that only raises `NotImplementedError`, or only returns an empty value beside a
+    /// comment that says it is unfinished.
+    fn python_placeholder(&mut self, node: tree_sitter::Node) {
+        let Some(body) = node.child_by_field_name("body") else {
+            return;
+        };
+        let mut statements = named_children(body);
+        if statements.first().is_some_and(|s| is_docstring(*s)) {
+            statements.remove(0);
+        }
+        if statements.len() > 1 {
+            return;
+        }
+        let only = statements.first().copied();
+        let stub = only.is_none_or(|s| is_trivial_python(self.text(s))) && self.comments_in(node).any(says_unfinished);
+        if stub || only.is_some_and(|s| self.python_unwritten(node, s)) {
+            self.report("no-placeholder-implementation", only.unwrap_or(body));
+        }
+    }
+
+    /// Python's abstract methods raise `NotImplementedError` too, with their subclasses often in other
+    /// files, and so do functions a decorator fills in. Those have to say they aren't written *yet*.
+    fn python_unwritten(&self, function: tree_sitter::Node, statement: tree_sitter::Node) -> bool {
+        let Some(error) = self.text(statement).strip_prefix("raise NotImplementedError") else {
+            return false;
+        };
+        let unwritten = matches!(error, "" | "()") || says_not_implemented(error) == Some(true);
+        let decorated = function.parent().filter(|p| p.kind() == "decorated_definition");
+        let decorators = decorated.map_or("", |d| &self.source[d.start_byte()..function.start_byte()]);
+        let is_scope = |n: &tree_sitter::Node| matches!(n.kind(), "class_definition" | "function_definition");
+        let outer = std::iter::successors(function.parent(), |n| n.parent()).find(is_scope);
+        let filled_in = decorated.is_some() || outer.is_some_and(|o| o.kind() == "class_definition");
+        unwritten && !decorators.contains("abstract") && (!filled_in || PY_YET_RE.is_match(error))
+    }
+
+    fn python_except(&mut self, node: tree_sitter::Node) {
+        let Some((block, caught)) = named_children(node).split_last().map(|(b, c)| (*b, c.to_vec())) else {
+            return;
+        };
+        let broad = self.texts(caught).iter().all(|c| PY_BROAD_RE.is_match(c));
+        let [only] = named_children(block)[..] else {
+            return;
+        };
+        let value = self.text(only).strip_prefix("return ").unwrap_or("").trim();
+        let empty = matches!(value, "[]" | "{}" | "()" | "list()" | "dict()" | "set()" | "tuple()");
+        if broad && empty && !self.explained(node) {
+            self.report("no-silent-fallback", only);
+        }
+    }
+
+    fn python_assert(&mut self, node: tree_sitter::Node) {
+        let Some(condition) = named_children(node).first().map(|c| unparenthesized(*c)) else {
+            return;
+        };
+        let parts = named_children(condition);
+        let passes = match condition.kind() {
+            // `assert (x, "message")`: a tuple with anything in it is true.
+            "tuple" => !parts.is_empty(),
+            "comparison_operator" => {
+                let operator = condition.child(1).map_or("", |o| self.text(o));
+                matches!((operator, &parts[..]), ("==" | "is", [a, b]) if always_equal(&python_value(self.text(*a)), &python_value(self.text(*b))))
+            }
+            _ => always_true(self.text(condition)),
+        };
+        if passes {
+            self.report("no-tautological-assertion", node);
+        }
+    }
+
+    /// `self.assertTrue(True)` and the like.
+    fn python_unittest(&mut self, node: tree_sitter::Node) {
+        let callee = node.child_by_field_name("function").map_or("", |f| self.text(f));
+        let Some(check) = callee.strip_prefix("self.assert") else {
+            return;
+        };
+        let args = node
+            .child_by_field_name("arguments")
+            .map(named_children)
+            .unwrap_or_default();
+        let values: Vec<_> = self.texts(args).into_iter().map(python_value).collect();
+        if always_passes(check, &values.iter().map(|v| &**v).collect::<Vec<_>>()) {
+            self.report("no-tautological-assertion", node);
+        }
+    }
+
+    /// testify's `assert.True(t, true)` and `require.Equal(t, 1, 1)`, and their `f` variants, called
+    /// on the package or on a value that holds `t`: `is := assert.New(t)`, or a suite.
+    fn go_testify(&mut self, node: tree_sitter::Node, testify: &Testify) {
+        let Some(function) = node.child_by_field_name("function").filter(|_| testify.imported()) else {
+            return;
+        };
+        let owner = function.child_by_field_name("operand");
+        // `import . "…/assert"` leaves no package name in front.
+        let name = function.child_by_field_name("field").unwrap_or(function);
+        let check = self.text(name).trim_end_matches('f');
+        let args = node
+            .child_by_field_name("arguments")
+            .map(named_children)
+            .unwrap_or_default();
+        let args = self.texts(args);
+        let passes = |skip: usize| always_passes(check, args.get(skip..).unwrap_or_default());
+        let on_package = passes(1) && testify.is_package(owner.unwrap_or(function), owner.is_none());
+        let on_value = || owner.is_some_and(|o| passes(0) && testify.asserts(o, self.text(name)));
+        if on_package || on_value() {
+            self.report("no-tautological-assertion", node);
+        }
+    }
+
+    /// A function that only panics or returns an error to say it isn't written, or only returns
+    /// empty values beside a comment that says so.
+    fn go_placeholder(&mut self, node: tree_sitter::Node) {
+        let Some(body) = node.child_by_field_name("body") else {
+            return;
+        };
+        let statements = go_statements(body);
+        if statements.len() > 1 {
+            return;
+        }
+        let only = statements.first().copied();
+        let unwritten = only
+            .is_some_and(|s| GO_FAILS_RE.is_match(self.text(s)) && says_not_implemented(self.text(s)) == Some(true));
+        let trivial =
+            only.is_none_or(|s| s.kind() == "return_statement" && go_values(s).iter().all(|v| self.go_trivial(*v)));
+        if unwritten || (trivial && self.comments_in(body).any(says_unfinished)) {
+            self.report("no-placeholder-implementation", only.unwrap_or(body));
+        }
+    }
+
+    fn go_trivial(&self, value: tree_sitter::Node) -> bool {
+        matches!(self.text(value), "true" | "false" | "0" | "\"\"") || self.go_empty(value)
+    }
+
+    /// `nil`, or a literal with nothing in it: `[]string{}`.
+    fn go_empty(&self, value: tree_sitter::Node) -> bool {
+        let text = self.text(value);
+        text == "nil" || (value.kind() == "composite_literal" && text.ends_with("{}"))
+    }
+
+    /// `if err != nil { return nil, nil }`: a failure reported as success with nothing in it.
+    fn go_fallback(&mut self, node: tree_sitter::Node) {
+        let failed = node
+            .child_by_field_name("condition")
+            .is_some_and(|c| GO_FAILED_RE.is_match(self.text(c)));
+        let Some(block) = node.child_by_field_name("consequence").filter(|_| failed) else {
+            return;
+        };
+        let [only] = go_statements(block)[..] else {
+            return;
+        };
+        let values = go_values(only);
+        let empty = only.kind() == "return_statement" && !values.is_empty() && values.iter().all(|v| self.go_empty(*v));
+        if empty && self.go_hides_failure(node, values.len()) && !self.explained(block) {
+            self.report("no-silent-fallback", only);
+        }
+    }
+
+    /// Whether empty values from the function around `node` look like success: a nil error after
+    /// another result, or a lone slice or map.
+    fn go_hides_failure(&self, node: tree_sitter::Node, values: usize) -> bool {
+        let is_function =
+            |n: &tree_sitter::Node| matches!(n.kind(), "function_declaration" | "method_declaration" | "func_literal");
+        let function = std::iter::successors(node.parent(), |n| n.parent()).find(is_function);
+        let Some(result) = function.and_then(|f| f.child_by_field_name("result")) else {
+            return false;
+        };
+        let last = match result.kind() {
+            "parameter_list" => named_children(result)
+                .last()
+                .and_then(|p| p.child_by_field_name("type")),
+            _ => Some(result),
+        };
+        last.is_some_and(|t| match values {
+            1 => matches!(t.kind(), "slice_type" | "map_type"),
+            _ => self.text(t) == "error",
+        })
     }
 
     fn python_function(&mut self, node: tree_sitter::Node) {
@@ -682,7 +1453,7 @@ impl<'a> TreeFile<'a> {
             return;
         }
         if node.child_by_field_name("type").is_some_and(|t| go_any(t, self.source)) {
-            for _ in 0..go_names(node) {
+            for _ in 0..go_names(node).len().max(1) {
                 self.report("no-any-parameters", node);
             }
         }
@@ -696,7 +1467,7 @@ impl<'a> TreeFile<'a> {
         let types: Vec<_> = if result.kind() == "parameter_list" {
             named_children(result)
                 .into_iter()
-                .filter_map(|p| Some((p.child_by_field_name("type")?, go_names(p))))
+                .filter_map(|p| Some((p.child_by_field_name("type")?, go_names(p).len().max(1))))
                 .collect()
         } else {
             vec![(result, 1)]
@@ -751,6 +1522,92 @@ impl<'a> TreeFile<'a> {
     }
 }
 
+/// Python and Go syntax that does more than read a value.
+const WORK: [&str; 18] = [
+    "assignment_statement",
+    "augmented_assignment",
+    "await",
+    "call",
+    "call_expression",
+    "dec_statement",
+    "defer_statement",
+    "delete_statement",
+    "for_statement",
+    "go_statement",
+    "inc_statement",
+    "raise_statement",
+    "select_statement",
+    "send_statement",
+    "type_conversion_expression",
+    "while_statement",
+    "with_statement",
+    "yield",
+];
+
+const LITERALS: [&str; 10] = [
+    "concatenated_string",
+    "false",
+    "float",
+    "float_literal",
+    "int_literal",
+    "integer",
+    "interpreted_string_literal",
+    "raw_string_literal",
+    "rune_literal",
+    "true",
+];
+
+fn explains(comment: &str) -> bool {
+    directive_rules(comment).is_empty() && !QUIETS_TOOL_RE.is_match(comment)
+}
+
+/// Comments that only quiet another tool: `# noqa: BLE001`. With a reason after it, one explains.
+static QUIETS_TOOL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:#|//)\s*(?:noqa|nosec|nolint|pragma|pylint|type|ruff)\b(?:[^\s]|\s[^-/#\s])*$")
+        .expect("valid regex")
+});
+static PY_YET_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:yet|todo|implement me)\b").expect("valid regex"));
+/// What a broad `except` catches: nothing named, `Exception` or `BaseException`.
+static PY_BROAD_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:Base)?Exception(?:\s+as\s+\w+)?$").expect("valid regex"));
+static GO_FAILS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:panic\(|return (?:[^()]*, )?(?:errors\.New|fmt\.Errorf)\()").expect("valid regex")
+});
+static GO_FAILED_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:\w*Err|err\w*) != nil$").expect("valid regex"));
+
+fn is_docstring(statement: tree_sitter::Node) -> bool {
+    statement.kind() == "expression_statement" && statement.named_child(0).is_some_and(|c| c.kind() == "string")
+}
+
+fn is_trivial_python(statement: &str) -> bool {
+    let value = statement.strip_prefix("return").unwrap_or(statement).trim();
+    matches!(
+        value,
+        "" | "pass" | "..." | "None" | "True" | "False" | "0" | "\"\"" | "''" | "[]" | "{}"
+    )
+}
+
+/// A Go block's statements, which the grammar wraps in a list.
+fn go_statements(block: tree_sitter::Node) -> Vec<tree_sitter::Node> {
+    named_children(block)
+        .into_iter()
+        .flat_map(|n| {
+            if n.kind() == "statement_list" {
+                named_children(n)
+            } else {
+                vec![n]
+            }
+        })
+        .collect()
+}
+
+/// The values a Go `return` gives.
+fn go_values(statement: tree_sitter::Node) -> Vec<tree_sitter::Node> {
+    statement.named_child(0).map(named_children).unwrap_or_default()
+}
+
 /// `__eq__`, `__getattr__`: a method whose signature Python's data model fixes.
 fn is_dunder(name: &str) -> bool {
     name.len() > 4 && name.starts_with("__") && name.ends_with("__")
@@ -768,31 +1625,202 @@ fn python_annotation(param: tree_sitter::Node) -> Option<tree_sitter::Node> {
     param.child_by_field_name("type")
 }
 
-/// How many values a parameter declaration stands for: its names, or one when unnamed.
-fn go_names(declaration: tree_sitter::Node) -> usize {
-    let mut cursor = declaration.walk();
-    declaration.children_by_field_name("name", &mut cursor).count().max(1)
-}
-
-/// The names a Go file's imports give the `unsafe` package: `unsafe`, an alias, or `.`. A name
-/// not among them is some other value, such as a parameter called `unsafe`.
-fn go_unsafe_imports<'a>(root: tree_sitter::Node, source: &'a str) -> Vec<&'a str> {
+/// The names a Go file's imports give the packages at `paths`: the last part of the path, an alias,
+/// or `.`. A name not among them is some other value, such as a parameter called `unsafe`.
+fn go_imports<'a>(root: tree_sitter::Node, source: &'a str, paths: &[&str]) -> Vec<&'a str> {
     let mut names = Vec::new();
-    walk(root, |node| {
-        let path = node.child_by_field_name("path").map(|p| &source[p.byte_range()]);
-        if node.kind() == "import_spec" && matches!(path, Some("\"unsafe\"" | "`unsafe`")) {
-            names.push(
-                node.child_by_field_name("name")
-                    .map_or("unsafe", |n| &source[n.byte_range()]),
-            );
-        }
-    });
+    let imports = named_children(root)
+        .into_iter()
+        .filter(|n| n.kind() == "import_declaration");
+    for import in imports {
+        walk(import, |node| {
+            let path = node
+                .child_by_field_name("path")
+                .filter(|_| node.kind() == "import_spec");
+            let path = path.map_or("", |p| source[p.byte_range()].trim_matches(['"', '`']));
+            if paths.contains(&path) {
+                let package = path.rsplit('/').next().unwrap_or(path);
+                names.push(
+                    node.child_by_field_name("name")
+                        .map_or(package, |n| &source[n.byte_range()]),
+                );
+            }
+        });
+    }
     names
 }
 
-/// Whether `name`, used at `node`, is a local binding that hides the package of that name: a
-/// parameter, receiver or result, or a declaration earlier in an enclosing block or header.
+/// What a Go file imports from testify, and what holds its assertions.
+struct Testify<'a> {
+    root: tree_sitter::Node<'a>,
+    source: &'a str,
+    /// Names for `assert` and `require`.
+    packages: Vec<&'a str>,
+    /// Names for `suite`.
+    suites: Vec<&'a str>,
+}
+
+impl<'a> Testify<'a> {
+    fn of(root: tree_sitter::Node<'a>, source: &'a str) -> Self {
+        let assertions = [
+            "github.com/stretchr/testify/assert",
+            "github.com/stretchr/testify/require",
+        ];
+        Testify {
+            root,
+            source,
+            packages: go_imports(root, source, &assertions),
+            suites: go_imports(root, source, &["github.com/stretchr/testify/suite"]),
+        }
+    }
+
+    fn imported(&self) -> bool {
+        !self.packages.is_empty() || !self.suites.is_empty()
+    }
+
+    fn text(&self, node: tree_sitter::Node) -> &'a str {
+        &self.source[node.byte_range()]
+    }
+
+    /// Whether `name` is the assert or require package, or with `dot`, a function from one.
+    fn is_package(&self, name: tree_sitter::Node, dot: bool) -> bool {
+        let text = self.text(name);
+        self.packages.contains(&if dot { "." } else { text }) && !go_local(name, text, self.source)
+    }
+
+    /// Whether calling `check` on `value` calls testify's.
+    fn asserts(&self, value: tree_sitter::Node<'a>, check: &str) -> bool {
+        self.type_of(value, GO_DEPTH)
+            .is_some_and(|t| self.has_check(t, check, GO_DEPTH))
+    }
+
+    /// Whether a type is testify's, or a struct that embeds one of them without its own `check`.
+    fn has_check(&self, declared: &str, check: &str, depth: u32) -> bool {
+        let from = |member: &str, names: &[&str]| {
+            declared
+                .strip_suffix(member)
+                .is_some_and(|package| names.contains(&package))
+        };
+        let embeds = || {
+            let mut embedded = self
+                .fields(declared)
+                .into_iter()
+                .filter(|f| f.child_by_field_name("name").is_none());
+            embedded.any(|f| self.declared(f).is_some_and(|t| self.has_check(t, check, depth - 1)))
+        };
+        declared == ASSERTIONS
+            || from(".Assertions", &self.packages)
+            || from(".Suite", &self.suites)
+            || (depth > 0 && !self.has_method(declared, check) && embeds())
+    }
+
+    /// The type a declaration gives, without its pointer.
+    fn declared(&self, declaration: tree_sitter::Node<'a>) -> Option<&'a str> {
+        let declared = declaration.child_by_field_name("type")?;
+        Some(self.text(declared).trim_start_matches('*'))
+    }
+
+    /// The type of an expression, as far as this file says. `depth` bounds how far to follow names.
+    fn type_of(&self, value: tree_sitter::Node<'a>, depth: u32) -> Option<&'a str> {
+        let depth = depth.checked_sub(1)?;
+        match value.kind() {
+            "identifier" => self.type_of_name(value, depth),
+            "parenthesized_expression" => self.type_of(value.named_child(0)?, depth),
+            "unary_expression" => self.type_of(value.child_by_field_name("operand")?, depth),
+            "composite_literal" => self.declared(value),
+            "selector_expression" => {
+                let owner = self.type_of(value.child_by_field_name("operand")?, depth)?;
+                let name = self.text(value.child_by_field_name("field")?);
+                let is_named = |f: &tree_sitter::Node| go_names(*f).into_iter().any(|n| self.text(n) == name);
+                self.declared(self.fields(owner).into_iter().find(is_named)?)
+            }
+            "call_expression" => self.type_of_call(value.child_by_field_name("function")?, depth),
+            _ => None,
+        }
+    }
+
+    fn type_of_name(&self, name: tree_sitter::Node<'a>, depth: u32) -> Option<&'a str> {
+        let text = self.text(name);
+        let binding = go_binding(name, text, self.source)?;
+        let (names, values) = match binding.kind() {
+            "short_var_declaration" => (named_children(binding.child_by_field_name("left")?), "right"),
+            "var_spec" => (go_names(binding), "value"),
+            "parameter_declaration" => return self.declared(binding),
+            _ => return None,
+        };
+        self.declared(binding).or_else(|| {
+            let at = names.into_iter().position(|n| self.text(n) == text)?;
+            let value = named_children(binding.child_by_field_name(values)?).get(at).copied()?;
+            self.type_of(value, depth)
+        })
+    }
+
+    /// The type a call gives: `assert.New(t)`, a suite's `Require()`, or a function in this file.
+    fn type_of_call(&self, function: tree_sitter::Node<'a>, depth: u32) -> Option<&'a str> {
+        let Some(owner) = function.child_by_field_name("operand") else {
+            let name = self.text(function);
+            let is_named = |f: &tree_sitter::Node| {
+                f.kind() == "function_declaration"
+                    && f.child_by_field_name("name").is_some_and(|n| self.text(n) == name)
+            };
+            let called = named_children(self.root).into_iter().find(is_named)?;
+            return Some(self.text(called.child_by_field_name("result")?).trim_start_matches('*'));
+        };
+        let method = self.text(function.child_by_field_name("field")?);
+        let made = method == "New" && self.is_package(owner, false);
+        let from_suite = || {
+            matches!(method, "Assert" | "Require")
+                && self
+                    .type_of(owner, depth)
+                    .is_some_and(|t| self.has_check(t, method, GO_DEPTH))
+        };
+        // Both packages name the type `Assertions`, and their checks are the same.
+        (made || from_suite()).then_some(ASSERTIONS)
+    }
+
+    /// The fields of a struct this file declares.
+    fn fields(&self, name: &str) -> Vec<tree_sitter::Node<'a>> {
+        let types = named_children(self.root)
+            .into_iter()
+            .filter(|n| n.kind() == "type_declaration")
+            .flat_map(named_children);
+        let mut named = types.filter(|t| t.child_by_field_name("name").is_some_and(|n| self.text(n) == name));
+        let body = named.find_map(|t| t.child_by_field_name("type")?.named_child(0));
+        body.filter(|b| b.kind() == "field_declaration_list")
+            .map(named_children)
+            .unwrap_or_default()
+    }
+
+    /// Whether this file gives a type its own method of this name.
+    fn has_method(&self, declared: &str, method: &str) -> bool {
+        named_children(self.root).into_iter().any(|n| {
+            let receiver = n.child_by_field_name("receiver").and_then(|r| r.named_child(0));
+            n.child_by_field_name("name").is_some_and(|m| self.text(m) == method)
+                && receiver.and_then(|r| self.declared(r)) == Some(declared)
+        })
+    }
+}
+
+/// What `assert.New` and `require.New` give, whatever the file calls the packages.
+const ASSERTIONS: &str = "testify.Assertions";
+
+/// How many names or embedded structs to follow: a type can embed a pointer to itself.
+const GO_DEPTH: u32 = 8;
+
+/// The names a declaration gives: none for an unnamed parameter or an embedded field.
+fn go_names(declaration: tree_sitter::Node) -> Vec<tree_sitter::Node> {
+    let mut cursor = declaration.walk();
+    declaration.children_by_field_name("name", &mut cursor).collect()
+}
+
+/// Whether `name`, used at `node`, is a local binding that hides the package of that name.
 fn go_local(node: tree_sitter::Node, name: &str, source: &str) -> bool {
+    go_binding(node, name, source).is_some()
+}
+
+/// The innermost declaration that gives `name` its meaning at `node`: a parameter, receiver or
+/// result, or a declaration earlier in an enclosing block or header.
+fn go_binding<'t>(node: tree_sitter::Node<'t>, name: &str, source: &str) -> Option<tree_sitter::Node<'t>> {
     let mut child = node;
     // `switch u := x.(type)` binds `u` in each clause's body, not in its `case` types.
     let mut case_type = false;
@@ -806,28 +1834,33 @@ fn go_local(node: tree_sitter::Node, name: &str, source: &str) -> bool {
         );
         let signature =
             (function && parent.child_by_field_name("body") != Some(child)) || parent.kind() == "parameter_list";
-        let earlier = named_children(parent).into_iter().take_while(|c| c.id() != child.id());
-        let mut binding = earlier.filter(|c| match c.kind() {
+        // A package's own declarations are in scope everywhere in it.
+        let package = parent.kind() == "source_file";
+        let earlier = named_children(parent)
+            .into_iter()
+            .take_while(|c| package || c.id() != child.id());
+        let declarations = earlier.filter(|c| match c.kind() {
             "parameter_list" | "parameter_declaration" => !signature,
             "expression_list" => !case_type,
             _ => true,
         });
-        if binding.any(|c| go_binds(c, name, source)) {
-            return true;
+        let binding = declarations.filter_map(|c| go_binds(c, name, source)).last();
+        if binding.is_some() {
+            return binding;
         }
         child = parent;
     }
-    false
+    None
 }
 
-/// Whether a declaration, parameter list or statement header binds `name`.
-fn go_binds(node: tree_sitter::Node, name: &str, source: &str) -> bool {
+/// The part of a declaration, parameter list or statement header that binds `name`.
+fn go_binds<'t>(node: tree_sitter::Node<'t>, name: &str, source: &str) -> Option<tree_sitter::Node<'t>> {
     let is_name = |n: tree_sitter::Node| &source[n.byte_range()] == name;
     let named = |field: &str| {
         let mut cursor = node.walk();
         node.children_by_field_name(field, &mut cursor).any(is_name)
     };
-    match node.kind() {
+    let binds = match node.kind() {
         // `u := …`, `for u := range …`, `case u := <-ch`, `switch u := x.(type)`.
         "short_var_declaration" | "range_clause" | "receive_statement" => node
             .child_by_field_name("left")
@@ -843,10 +1876,11 @@ fn go_binds(node: tree_sitter::Node, name: &str, source: &str) -> bool {
         | "type_spec"
         | "type_alias" => named("name"),
         "var_declaration" | "const_declaration" | "var_spec_list" | "parameter_list" | "for_clause" => {
-            named_children(node).into_iter().any(|c| go_binds(c, name, source))
+            return named_children(node).into_iter().find_map(|c| go_binds(c, name, source));
         }
         _ => false,
-    }
+    };
+    binds.then_some(node)
 }
 
 /// `any` or `interface{}`.
@@ -888,22 +1922,33 @@ fn go_comma_ok(assertion: tree_sitter::Node) -> bool {
 
 pub fn go(root: tree_sitter::Node, source: &str, comments: &HashMap<u32, Comment>) -> Vec<NativeFinding> {
     let mut file = TreeFile::new("anti-slop-go", &GO, source, comments);
-    let unsafe_names = go_unsafe_imports(root, source);
+    let unsafe_names = go_imports(root, source, &["unsafe"]);
+    let testify = Testify::of(root, source);
     let dot_unsafe = unsafe_names.contains(&".");
     walk(root, |node| match node.kind() {
+        "call_expression" => {
+            file.go_testify(node, &testify);
+            if dot_unsafe {
+                file.go_dot_unsafe(node);
+            }
+        }
         // `args ...any` (a variadic_parameter_declaration) forwards arguments, as fmt-style
         // wrappers do: not a contract, so not flagged.
         "parameter_declaration" => file.go_parameter(node),
         "function_declaration" | "method_declaration" | "func_literal" | "function_type" | "method_elem" => {
-            file.go_result(node)
+            file.go_result(node);
+            file.go_placeholder(node);
+            file.test_branches(node);
         }
+        "if_statement" => file.go_fallback(node),
         "map_type" => file.go_map(node),
         "type_assertion_expression" if !go_comma_ok(node) => file.report("no-unchecked-type-assertion", node),
         "selector_expression" | "qualified_type" => file.go_unsafe(node, &unsafe_names),
         // `import . "unsafe"`: `Pointer(p)`, `Sizeof(x)`, with no package name in front.
-        "type_identifier" | "call_expression" if dot_unsafe => file.go_dot_unsafe(node),
+        "type_identifier" if dot_unsafe => file.go_dot_unsafe(node),
         _ => {}
     });
+    file.elisions();
     file.out
 }
 

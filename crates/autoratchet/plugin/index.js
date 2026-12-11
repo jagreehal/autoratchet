@@ -16,6 +16,10 @@ import { noUnknownTypeAliasesRule } from './rules/no-unknown-type-aliases.js';
 import { noUnsafeDictionaryTypeRule } from './rules/no-unsafe-dictionary-type.js';
 import { noWidenThenAssertRule } from './rules/no-widen-then-assert.js';
 import { requireSafetyCommentForTypeAssertionRule } from './rules/require-safety-comment-for-type-assertion.js';
+import { noPlaceholderImplementationRule } from './rules/no-placeholder-implementation.js';
+import { noSilentFallbackRule } from './rules/no-silent-fallback.js';
+import { noTautologicalAssertionRule } from './rules/no-tautological-assertion.js';
+import { noTestEnvBranchRule } from './rules/no-test-env-branch.js';
 
 export default {
   meta: { name: 'anti-slop' },
@@ -37,5 +41,9 @@ export default {
     'no-unsafe-dictionary-type': noUnsafeDictionaryTypeRule,
     'no-widen-then-assert': noWidenThenAssertRule,
     'require-safety-comment-for-type-assertion': requireSafetyCommentForTypeAssertionRule,
+    'no-placeholder-implementation': noPlaceholderImplementationRule,
+    'no-silent-fallback': noSilentFallbackRule,
+    'no-tautological-assertion': noTautologicalAssertionRule,
+    'no-test-env-branch': noTestEnvBranchRule,
   },
 };
