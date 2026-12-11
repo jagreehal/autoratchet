@@ -62,8 +62,8 @@ successful checkout can show that a directory is new. Any other failure is not "
 missing target ref (try `origin/main`), a failed checkout, exit 4 (the tool failed) or exit 3 with a `problems` list (a file in the base
 does not parse) all mean the base could not be measured, so say so and rely on `check`'s report
 rather than treating those functions as new. Budget against the merge base, because that is what
-CI enforces; the agent hook compares with the last commit, so after a commit it can pass a change
-that CI fails.
+CI enforces, and so does the agent hook before you finish. Its check after each edit compares with
+the last commit.
 
 When a budget is zero or less, adding a branch to that function fails the check. Put the new
 behaviour where there is room: a new, well-named function the old one calls, a table entry, or a new case of a handler that already exists. This is the most common way agents trip the check, so
@@ -142,6 +142,13 @@ and an existing one may not gain any. The report lists each finding's line and r
   non-null assertions, no `eval`, throw `Error`s, no unreachable code or fallthrough.
 - **One array pass**: not `.filter().map()` (use `flatMap` or `.values().filter().map().toArray()`),
   and no spreading or copying the accumulator in `reduce` (push to it and return it).
+- **No stubs**: a function that only throws "not implemented", or returns an empty value beside a TODO,
+  fails, and so does a comment such as `// ... rest of the code`. Write the code, or tell the user it
+  is unfinished.
+- **No `catch { return [] }` after an `await`**: let the error through. If empty is the right answer,
+  say why in a comment in the `catch`.
+- **No `expect(true).toBe(true)`**: assert on a result of the code under test. No made-up results
+  under `NODE_ENV === 'test'` in production code: pass in what it depends on.
 
 ## Don't game the metric
 

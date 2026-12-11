@@ -62,8 +62,8 @@ successful checkout can show that a directory is new. Any other failure is not "
 missing target ref (try `origin/main`), a failed checkout, exit 4 (the tool failed) or exit 3 with a `problems` list (a file in the base
 does not parse) all mean the base could not be measured, so say so and rely on `check`'s report
 rather than treating those functions as new. Budget against the merge base, because that is what
-CI enforces; the agent hook compares with the last commit, so after a commit it can pass a change
-that CI fails.
+CI enforces, and so does the agent hook before you finish. Its check after each edit compares with
+the last commit.
 
 Functions are top-level functions and methods: `parse`, `Order.total`, `Order.total.setter`,
 `Outer.Inner.method`. **A function nested inside another counts as part of it**, and so does a
@@ -134,6 +134,15 @@ the same ratchet and a limit of 0. The report names the rule and line.
   `TypeGuard`/`TypeIs` functions and dunder methods (`__eq__(self, other: object)`) are exempt.
 - **No `dict[str, Any]`** (or `Mapping`/`object` variants): use a TypedDict or dataclass.
 - **Every `cast(...)` needs `# SAFETY: <the checked invariant>`** on the line above it, or above the first line of its statement.
+- **No stubs**: a function that only raises `NotImplementedError`, or returns an empty value beside a
+  TODO, fails, and so does a comment such as `# ... rest of the code`. Write the code, or tell the
+  user it is unfinished. Abstract methods are fine.
+- **No `except Exception: return []`**: let the exception through, or catch the one you expect. If
+  empty is the right answer, say why in a comment there.
+- **No assertions on constants** (`assert True`, or the tuple `assert (x, "message")`): assert on a
+  result of the code under test.
+- **No made-up results for tests** (`if "pytest" in sys.modules: return True`): run the
+  real code in tests, and pass in what it depends on.
 
 ## Override comments are for people
 

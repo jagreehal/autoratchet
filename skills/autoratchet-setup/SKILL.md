@@ -165,8 +165,8 @@ overrides every language's config. The lint limit is 0 for new code and the rule
 ## 6. Claude Code hooks
 
 Only if the user asked for agent hooks (or for a full rollout, and said yes). They make the agent
-hear about a regression after each edit and before it finishes. Copy only the hook here; skills
-are step 7.
+hear about a regression after each edit and before it finishes, and leave override comments to a
+person. Copy only the hook here; skills are step 7.
 
 ```bash
 mkdir -p .claude/hooks

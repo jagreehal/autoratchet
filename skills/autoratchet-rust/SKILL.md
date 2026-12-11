@@ -62,8 +62,8 @@ successful checkout can show that a directory is new. Any other failure is not "
 missing target ref (try `origin/main`), a failed checkout, exit 4 (the tool failed) or exit 3 with a `problems` list (a file in the base
 does not parse) all mean the base could not be measured, so say so and rely on `check`'s report
 rather than treating those functions as new. Budget against the merge base, because that is what
-CI enforces; the agent hook compares with the last commit, so after a commit it can pass a change
-that CI fails.
+CI enforces, and so does the agent hook before you finish. Its check after each edit compares with
+the last commit.
 
 Functions are named `parse`, `Order::total`, `<Order as Display>::fmt`, `Validate::check`,
 `billing::charge`, `charge>retry` (nested fn) and `charge>items.iter().map()` (closure).
@@ -138,6 +138,13 @@ the same ratchet and a limit of 0. The report names the rule and line.
 - **No `mem::transmute`**: convert with `from_*`/`to_*` methods or a parser.
 - **No `dyn Any` in signatures**: take and return a named type or an enum of the cases.
   The `dyn Any + Send` panic payload is exempt.
+- **No stubs**: `todo!()`, a function that is only `unimplemented!()`, or one that returns an empty
+  value beside a TODO fails, and so does a comment such as `// ... rest of the code`. Write the code,
+  or tell the user it is unfinished.
+- **No `Err(_) => vec![]`**: propagate with `?`. If empty is the right answer, say why in a comment there.
+- **No assertions on constants** (`assert!(true)`): assert on a result of the code under test.
+- **No made-up results for tests** (`if cfg!(test) { return true; }`): run the
+  real code in tests, and pass in what it depends on.
 
 ## Override attributes and comments are for people
 

@@ -23,3 +23,4 @@ mod settings;
 pub mod slop;
 pub mod snapshots;
 pub mod tools;
+mod unfinished;

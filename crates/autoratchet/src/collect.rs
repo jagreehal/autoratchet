@@ -295,8 +295,8 @@ fn collect_js(root: &Path, files: &[PathBuf], tools: &Tools) -> Result<Snapshots
         .map_err(|e| e.to_string())?;
     // Real paths: on macOS the temp dir sits behind the /var symlink, and Oxlint's import
     // resolver then sees a file and its own import as two paths (import/no-self-import misses).
-    let target = std::fs::canonicalize(copy.path()).map_err(|e| e.to_string())?;
-    let config_dir = std::fs::canonicalize(config.path()).map_err(|e| e.to_string())?;
+    let target = canonical(copy.path())?;
+    let config_dir = canonical(config.path())?;
     let copies: Vec<PathBuf> = files.iter().map(|f| target.join(relative(root, f))).collect();
 
     // Copy and parse in parallel: every file is parsed once, for names and parse errors.
@@ -323,6 +323,18 @@ fn collect_js(root: &Path, files: &[PathBuf], tools: &Tools) -> Result<Snapshots
         }
     }
     Ok(snapshots)
+}
+
+/// The real path, spelled `C:\…` on Windows, as Node.js and Oxlint spell it.
+fn canonical(path: &Path) -> Result<PathBuf, String> {
+    let real = std::fs::canonicalize(path).map_err(|e| e.to_string())?;
+    Ok(real.to_str().map_or(real.clone(), |p| PathBuf::from(plain(p))))
+}
+
+fn plain(path: &str) -> &str {
+    path.strip_prefix(r"\\?\")
+        .filter(|p| p.as_bytes().get(1) == Some(&b':'))
+        .unwrap_or(path)
 }
 
 /// Run `work` over `items` on every core, keeping order. The first error wins.
@@ -558,6 +570,14 @@ fn push_finding(snapshots: &mut Snapshots, file_path: &str, function: Option<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_paths() {
+        assert_eq!(plain(r"\\?\C:\Temp\a"), r"C:\Temp\a");
+        for path in [r"\\?\UNC\server\a", r"C:\Temp\a", "/tmp/a"] {
+            assert_eq!(plain(path), path);
+        }
+    }
 
     #[test]
     fn defuse_keeps_length() {

@@ -222,6 +222,8 @@ pub fn tree_sitter_error(root: tree_sitter::Node) -> Option<String> {
 /// string literal is never a comment.
 pub struct Comment<'s> {
     pub line: u32,
+    /// Byte offset.
+    pub start: usize,
     pub starts_line: bool,
     pub text: &'s str,
 }
@@ -353,6 +355,7 @@ pub fn comments<'s>(root: tree_sitter::Node, source: &'s str) -> std::collection
             let line = node.start_position().row as u32 + 1;
             found.entry(line).or_insert(Comment {
                 line,
+                start: node.start_byte(),
                 starts_line,
                 text: source[node.byte_range()].trim(),
             });

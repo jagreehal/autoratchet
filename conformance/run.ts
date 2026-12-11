@@ -175,6 +175,59 @@ const gitCases: Record<string, (tmp: string) => unknown> = {
       strict: checkResult(repo, ['--base', 'main', '--require-override-approval']),
     };
   },
+  'git-hook': (tmp) => {
+    // The agent hook's Stop check covers what the branch committed, not only the working tree.
+    const repo = newRepo(tmp, 'hook', {
+      'src/payments.ts': read('fixture-fail/base/payments.ts'),
+      'src/charts.ts': read('fixture-override/base/charts.ts'),
+    });
+    const wrapper = path.join(repo, '.git', 'autoratchet');
+    const quoted = [cmd ?? '', ...cmdArgs].map((part) => `'${part}'`).join(' ');
+    fs.writeFileSync(wrapper, `#!/bin/sh\nexec ${quoted} "$@"\n`, { mode: 0o755 });
+    const hook = path.join(here, '..', 'agent-hooks', 'claude-code', 'complexity-check.sh');
+    const runHook = (mode: string, active = false) => {
+      const run = spawnSync('bash', [hook, mode], {
+        cwd: repo,
+        env: { ...toolEnv, AUTORATCHET: wrapper, CLAUDE_PROJECT_DIR: repo },
+        input: JSON.stringify({ session_id: 'conformance', stop_hook_active: active }),
+        encoding: 'utf8',
+      });
+      return {
+        exit: run.status,
+        payments: run.stderr.includes('processPayment'),
+        overrides: run.stderr.includes('New complexity override comments'),
+      };
+    };
+    const stop = (active = false) => runHook('stop', active);
+    const unchanged = stop();
+    git(repo, 'checkout', '-qb', 'feature');
+    write(repo, { 'src/payments.ts': read('fixture-fail/head/payments.ts') });
+    const uncommitted = stop();
+    git(repo, 'commit', '-qam', 'worse');
+    const committed = stop();
+    const secondAttempt = stop(true);
+    write(repo, {
+      'src/payments.ts': read('fixture-fail/base/payments.ts'),
+      'src/charts.ts': read('fixture-override/head/charts.ts'),
+    });
+    const newOverride = stop();
+    // Committed during the turn, it is the agent's; before the turn, a person's.
+    const start = runHook('start');
+    git(repo, 'commit', '-qam', 'override');
+    const agentApproves = stop();
+    runHook('start');
+    const personApproved = stop();
+    return {
+      unchanged,
+      uncommitted,
+      committed,
+      secondAttempt,
+      newOverride,
+      start,
+      agentApproves,
+      personApproved,
+    };
+  },
   'git-config': (tmp) => {
     // Limits come from the stricter of the base commit's config and the working tree's:
     // loosening .oxlintrc.json has no effect yet, a new ruff.toml limit applies at once.
